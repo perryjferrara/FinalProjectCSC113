@@ -1,9 +1,16 @@
 #include <Arduino.h>
-#include "DHT.h"
-#include <ArduinoJson.h>
+#include "DHT.h"          // Required for DHT sensor
+#include <ArduinoJson.h>  // Required for JSON handling
 #include <WiFi.h>         // Required for ESP32 Wi-Fi
-#include <PubSubClient.h> // Required for MQTT (Install via Library Manager)
+#include <PubSubClient.h> // Required for MQTT
 #include <Wire.h>         // Required for I2C communication with OLED
+#include <U8g2lib.h>      // Required for OLED display
+#include <pitches.h>      // Required for buzzer tones
+#include "scheduler.h"    // Required for task scheduling
+
+// Constructor for a 0.96-inch SSD1306 128x64 I2C display using U8g2
+// U8G2_R0 means no rotation
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/U8X8_PIN_NONE);
 
 // --- Pin Configurations ---
 #define DHTPIN 22
@@ -24,6 +31,20 @@ const int mqtt_port = 1883;
 
 // Your specific MQTT Topic
 const char *mqtt_topic = "csc113/ambientenv/";
+
+// --- Melody and Note Durations ---
+int melody[] = {
+    NOTE_C5, NOTE_D5, NOTE_E5, NOTE_F5, NOTE_E5, NOTE_D5, NOTE_C5, NOTE_C5,
+    NOTE_AS4, NOTE_A4, NOTE_AS4, NOTE_C5, NOTE_C5, NOTE_C5, NOTE_D5, NOTE_C5,
+    NOTE_AS4, NOTE_A4, NOTE_G4, NOTE_F4, NOTE_G4, NOTE_A4, NOTE_AS4, NOTE_A4,
+    NOTE_G4, NOTE_A4, NOTE_AS4, NOTE_C5, NOTE_D5, NOTE_E5, NOTE_F5};
+
+int noteDurations[] = {
+    4, 4, 2, 4, 4, 4, 2, 4,
+    4, 4, 4, 2, 8, 4, 4, 4,
+    2, 4, 4, 4, 4, 2, 4, 4,
+    4, 4, 4, 4, 4, 4, 1 // The final NOTE_F5 holds out as a massive whole note (1)
+};
 
 // --- Object Initializations ---
 DHT dht(DHTPIN, DHTTYPE);
@@ -84,13 +105,17 @@ void setup()
 
   Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
 
+  u8g2.begin();
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_ncenB08_tr);
+  u8g2.drawStr(0, 10, "OLED Ready");
+  u8g2.sendBuffer();
+
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
 
   setup_wifi();
   client.setServer(mqtt_server, mqtt_port);
-
-  Serial.println("before dht begin");
   dht.begin();
 }
 
@@ -135,21 +160,35 @@ void measureTemp()
   if (client.publish(mqtt_topic, jsonBuffer))
   {
     Serial.println("Publish successful!");
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_ncenB08_tr);
+    u8g2.drawStr(0, 10, "Publish successful!");
+    u8g2.sendBuffer();
   }
   else
   {
     Serial.println("Publish failed. Is the payload too large or broker down?");
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_ncenB08_tr);
+    u8g2.drawStr(0, 10, "Publish failed!");
+    u8g2.sendBuffer();
   }
 }
 
 void loop()
 {
-  // Keep the MQTT client connection alive
+  static unsigned long lastRead = 0;
+
   if (!client.connected())
   {
     reconnect();
   }
   client.loop();
 
-  measureTemp();
+  unsigned long now = millis();
+  if (now - lastRead >= 2500)
+  {
+    lastRead = now;
+    measureTemp();
+  }
 }
