@@ -1,0 +1,577 @@
+[
+  {
+    "id": "csc113-flow",
+    "type": "tab",
+    "label": "CSC 113 environmental monitor",
+    "disabled": false,
+    "info": "",
+    "env": [
+      {
+        "name": "DEVICE_ID",
+        "value": "PF",
+        "type": "str"
+      }
+    ]
+  },
+  {
+    "id": "csc113-sub",
+    "type": "mqtt in",
+    "z": "csc113-flow",
+    "x": 140,
+    "y": 120,
+    "wires": [
+      [
+        "csc113-read"
+      ]
+    ],
+    "name": "ESP32 telemetry",
+    "topic": "csc113/ambientenv/",
+    "qos": "0",
+    "datatype": "auto-detect",
+    "broker": "csc113-broker",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0
+  },
+  {
+    "id": "csc113-read",
+    "type": "function",
+    "z": "csc113-flow",
+    "x": 370,
+    "y": 120,
+    "wires": [
+      [
+        "csc113-temp"
+      ],
+      [
+        "csc113-rh"
+      ],
+      [
+        "csc113-time"
+      ],
+      [
+        "csc113-chart"
+      ],
+      [
+        "csc113-status"
+      ]
+    ],
+    "name": "Validate and unpack telemetry",
+    "func": "let reading = msg.payload;\nif (typeof reading === \"string\") {\n    try { reading = JSON.parse(reading); } catch { return null; }\n}\nif (!reading || reading.ID !== (env.get(\"DEVICE_ID\") || \"PF\")) return null;\nconst temp = reading.temperature?.celsius;\nconst humidity = reading.humidity;\nif (!Number.isFinite(temp) || !Number.isFinite(humidity)) return null;\n\nconst received = Date.now();\nconst ageMs = Number.isFinite(reading.sampleAgeMs) ? Math.max(0, reading.sampleAgeMs) : 0;\nconst sampleAt = received - ageMs;\nconst sequence = reading.sampleSeq;\nlet chart = null;\nif (reading.sensorOK !== false &&\n    (!Number.isInteger(sequence) || context.get(\"sampleSeq\") !== sequence)) {\n    chart = {payload: temp, timestamp: sampleAt, topic: \"Temperature\"};\n    context.set(\"sampleSeq\", sequence);\n}\nconst switchText = (value) => typeof value === \"boolean\" ? (value ? \"on\" : \"off\") : \"unknown\";\nconst sensor = reading.sensorOK === false ? \" · DHT failed, last valid sample\" : \"\";\nconst alarm = reading.alarmActive ? \" · sounding\" : \"\";\nconst outputs = \"Alarm \" + (reading.alarmMode || \"unknown\") + alarm +\n    \" · LED \" + switchText(reading.ledEnabled) + \" · OLED \" + switchText(reading.displayEnabled);\nreturn [\n    {payload: temp.toFixed(1) + \" °C\"},\n    {payload: humidity.toFixed(0) + \" %RH\"},\n    {payload: new Date(received).toLocaleTimeString() + \" · sample \" + (ageMs / 1000).toFixed(1) + \" s old\" + sensor},\n    chart,\n    {payload: outputs}\n];",
+    "outputs": 5,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": []
+  },
+  {
+    "id": "csc113-chart",
+    "type": "ui-chart",
+    "z": "csc113-flow",
+    "x": 650,
+    "y": 180,
+    "wires": [],
+    "group": "csc113-readings",
+    "order": 5,
+    "name": "Temperature history",
+    "label": "Temperature · last 15 min",
+    "width": 6,
+    "height": 5,
+    "chartType": "line",
+    "category": "topic",
+    "categoryType": "msg",
+    "xAxisLabel": "",
+    "xAxisProperty": "timestamp",
+    "xAxisPropertyType": "msg",
+    "xAxisType": "timescale",
+    "xAxisFormat": "{HH}:{mm}",
+    "xAxisFormatType": "auto",
+    "xmin": "",
+    "xmax": "",
+    "yAxisLabel": "°C",
+    "yAxisProperty": "payload",
+    "yAxisPropertyType": "msg",
+    "ymin": "",
+    "ymax": "",
+    "action": "append",
+    "showLegend": false,
+    "pointShape": "circle",
+    "pointRadius": 2,
+    "removeOlder": 15,
+    "removeOlderUnit": "60",
+    "removeOlderPoints": "",
+    "colors": [
+      "#167E78"
+    ]
+  },
+  {
+    "id": "csc113-format",
+    "type": "function",
+    "z": "csc113-flow",
+    "x": 420,
+    "y": 440,
+    "wires": [
+      [
+        "csc113-pub"
+      ]
+    ],
+    "name": "Address command to ESP32",
+    "func": "const allowed = [\"ALARM_ON\", \"ALARM_OFF\", \"ALARM_AUTO\", \"LED_ON\", \"LED_OFF\", \"DISPLAY_ON\", \"DISPLAY_OFF\"];\nif (!allowed.includes(msg.payload)) return null;\nmsg.payload = JSON.stringify({ID: env.get(\"DEVICE_ID\") || \"PF\", cmd: msg.payload});\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": []
+  },
+  {
+    "id": "csc113-pub",
+    "type": "mqtt out",
+    "z": "csc113-flow",
+    "x": 660,
+    "y": 440,
+    "wires": [],
+    "name": "ESP32 commands",
+    "topic": "csc113/ambientenv/listen",
+    "qos": "1",
+    "retain": "false",
+    "broker": "csc113-broker",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": ""
+  },
+  {
+    "id": "csc113-broker",
+    "type": "mqtt-broker",
+    "name": "HiveMQ demo",
+    "broker": "broker.hivemq.com",
+    "port": "1883",
+    "clientid": "",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true
+  },
+  {
+    "id": "csc113-ui",
+    "type": "ui-base",
+    "name": "CSC 113 ESP32 Monitor",
+    "path": "/esp32-monitor",
+    "appIcon": "",
+    "includeClientData": true,
+    "acceptsClientConfig": [],
+    "showPathInSidebar": false,
+    "headerContent": "page",
+    "navigationStyle": "default",
+    "titleBarStyle": "default",
+    "showReconnectNotification": true,
+    "notificationDisplayTime": 2,
+    "showDisconnectNotification": true,
+    "allowInstall": true
+  },
+  {
+    "id": "csc113-page",
+    "type": "ui-page",
+    "name": "Temperature monitor",
+    "ui": "csc113-ui",
+    "path": "/temperature",
+    "icon": "thermometer",
+    "layout": "grid",
+    "theme": "csc113-theme",
+    "breakpoints": [
+      {
+        "name": "Default",
+        "px": "0",
+        "cols": "3"
+      },
+      {
+        "name": "Tablet",
+        "px": "768",
+        "cols": "6"
+      },
+      {
+        "name": "Desktop",
+        "px": "1024",
+        "cols": "12"
+      }
+    ],
+    "order": 1,
+    "className": "",
+    "visible": "true",
+    "disabled": "false"
+  },
+  {
+    "id": "csc113-readings",
+    "type": "ui-group",
+    "name": "Live readings",
+    "page": "csc113-page",
+    "width": 6,
+    "height": 1,
+    "order": 1,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false",
+    "groupType": "default"
+  },
+  {
+    "id": "csc113-controls",
+    "type": "ui-group",
+    "name": "Board controls",
+    "page": "csc113-page",
+    "width": 6,
+    "height": 1,
+    "order": 2,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false",
+    "groupType": "default"
+  },
+  {
+    "id": "csc113-theme",
+    "type": "ui-theme",
+    "name": "Monitor default",
+    "colors": {
+      "surface": "#FFFFFF",
+      "primary": "#167E78",
+      "bgPage": "#F4F7F9",
+      "groupBg": "#FFFFFF",
+      "groupOutline": "#DCE4EA"
+    },
+    "sizes": {
+      "density": "default",
+      "pagePadding": "12px",
+      "groupGap": "12px",
+      "groupBorderRadius": "6px",
+      "widgetGap": "8px"
+    }
+  },
+  {
+    "id": "csc113-temp",
+    "type": "ui-text",
+    "z": "csc113-flow",
+    "x": 655,
+    "y": 68,
+    "wires": [],
+    "group": "csc113-readings",
+    "order": 1,
+    "name": "Temperature",
+    "label": "Temperature",
+    "width": 3,
+    "height": 1,
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "value": "payload",
+    "valueType": "msg"
+  },
+  {
+    "id": "csc113-rh",
+    "type": "ui-text",
+    "z": "csc113-flow",
+    "x": 655,
+    "y": 96,
+    "wires": [],
+    "group": "csc113-readings",
+    "order": 2,
+    "name": "Humidity",
+    "label": "Humidity",
+    "width": 3,
+    "height": 1,
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "value": "payload",
+    "valueType": "msg"
+  },
+  {
+    "id": "csc113-time",
+    "type": "ui-text",
+    "z": "csc113-flow",
+    "x": 655,
+    "y": 124,
+    "wires": [],
+    "group": "csc113-readings",
+    "order": 3,
+    "name": "Last received",
+    "label": "Last received",
+    "width": 6,
+    "height": 1,
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "value": "payload",
+    "valueType": "msg"
+  },
+  {
+    "id": "csc113-status",
+    "type": "ui-text",
+    "z": "csc113-flow",
+    "x": 655,
+    "y": 152,
+    "wires": [],
+    "group": "csc113-readings",
+    "order": 4,
+    "name": "Outputs",
+    "label": "Outputs",
+    "width": 6,
+    "height": 1,
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "value": "payload",
+    "valueType": "msg"
+  },
+  {
+    "id": "csc113-btn-1",
+    "type": "ui-button",
+    "z": "csc113-flow",
+    "x": 160,
+    "y": 305,
+    "wires": [
+      [
+        "csc113-format"
+      ]
+    ],
+    "group": "csc113-controls",
+    "order": 1,
+    "label": "Alarm on",
+    "name": "Alarm on",
+    "width": 2,
+    "height": 1,
+    "passthru": false,
+    "emulateClick": false,
+    "background": "",
+    "color": "",
+    "icon": "",
+    "buttonColor": "",
+    "textColor": "",
+    "iconColor": "",
+    "iconPosition": "left",
+    "payload": "ALARM_ON",
+    "payloadType": "str",
+    "topic": "topic",
+    "topicType": "msg",
+    "className": "",
+    "enableClick": true,
+    "enablePointerdown": false,
+    "enablePointerup": false
+  },
+  {
+    "id": "csc113-btn-2",
+    "type": "ui-button",
+    "z": "csc113-flow",
+    "x": 160,
+    "y": 340,
+    "wires": [
+      [
+        "csc113-format"
+      ]
+    ],
+    "group": "csc113-controls",
+    "order": 2,
+    "label": "Alarm off",
+    "name": "Alarm off",
+    "width": 2,
+    "height": 1,
+    "passthru": false,
+    "emulateClick": false,
+    "background": "",
+    "color": "",
+    "icon": "",
+    "buttonColor": "",
+    "textColor": "",
+    "iconColor": "",
+    "iconPosition": "left",
+    "payload": "ALARM_OFF",
+    "payloadType": "str",
+    "topic": "topic",
+    "topicType": "msg",
+    "className": "",
+    "enableClick": true,
+    "enablePointerdown": false,
+    "enablePointerup": false
+  },
+  {
+    "id": "csc113-btn-3",
+    "type": "ui-button",
+    "z": "csc113-flow",
+    "x": 160,
+    "y": 375,
+    "wires": [
+      [
+        "csc113-format"
+      ]
+    ],
+    "group": "csc113-controls",
+    "order": 3,
+    "label": "Alarm auto",
+    "name": "Alarm auto",
+    "width": 2,
+    "height": 1,
+    "passthru": false,
+    "emulateClick": false,
+    "background": "",
+    "color": "",
+    "icon": "",
+    "buttonColor": "",
+    "textColor": "",
+    "iconColor": "",
+    "iconPosition": "left",
+    "payload": "ALARM_AUTO",
+    "payloadType": "str",
+    "topic": "topic",
+    "topicType": "msg",
+    "className": "",
+    "enableClick": true,
+    "enablePointerdown": false,
+    "enablePointerup": false
+  },
+  {
+    "id": "csc113-btn-4",
+    "type": "ui-button",
+    "z": "csc113-flow",
+    "x": 160,
+    "y": 410,
+    "wires": [
+      [
+        "csc113-format"
+      ]
+    ],
+    "group": "csc113-controls",
+    "order": 4,
+    "label": "LED on",
+    "name": "LED on",
+    "width": 3,
+    "height": 1,
+    "passthru": false,
+    "emulateClick": false,
+    "background": "",
+    "color": "",
+    "icon": "",
+    "buttonColor": "",
+    "textColor": "",
+    "iconColor": "",
+    "iconPosition": "left",
+    "payload": "LED_ON",
+    "payloadType": "str",
+    "topic": "topic",
+    "topicType": "msg",
+    "className": "",
+    "enableClick": true,
+    "enablePointerdown": false,
+    "enablePointerup": false
+  },
+  {
+    "id": "csc113-btn-5",
+    "type": "ui-button",
+    "z": "csc113-flow",
+    "x": 160,
+    "y": 445,
+    "wires": [
+      [
+        "csc113-format"
+      ]
+    ],
+    "group": "csc113-controls",
+    "order": 5,
+    "label": "LED off",
+    "name": "LED off",
+    "width": 3,
+    "height": 1,
+    "passthru": false,
+    "emulateClick": false,
+    "background": "",
+    "color": "",
+    "icon": "",
+    "buttonColor": "",
+    "textColor": "",
+    "iconColor": "",
+    "iconPosition": "left",
+    "payload": "LED_OFF",
+    "payloadType": "str",
+    "topic": "topic",
+    "topicType": "msg",
+    "className": "",
+    "enableClick": true,
+    "enablePointerdown": false,
+    "enablePointerup": false
+  },
+  {
+    "id": "csc113-btn-6",
+    "type": "ui-button",
+    "z": "csc113-flow",
+    "x": 160,
+    "y": 480,
+    "wires": [
+      [
+        "csc113-format"
+      ]
+    ],
+    "group": "csc113-controls",
+    "order": 6,
+    "label": "OLED on",
+    "name": "OLED on",
+    "width": 3,
+    "height": 1,
+    "passthru": false,
+    "emulateClick": false,
+    "background": "",
+    "color": "",
+    "icon": "",
+    "buttonColor": "",
+    "textColor": "",
+    "iconColor": "",
+    "iconPosition": "left",
+    "payload": "DISPLAY_ON",
+    "payloadType": "str",
+    "topic": "topic",
+    "topicType": "msg",
+    "className": "",
+    "enableClick": true,
+    "enablePointerdown": false,
+    "enablePointerup": false
+  },
+  {
+    "id": "csc113-btn-7",
+    "type": "ui-button",
+    "z": "csc113-flow",
+    "x": 160,
+    "y": 515,
+    "wires": [
+      [
+        "csc113-format"
+      ]
+    ],
+    "group": "csc113-controls",
+    "order": 7,
+    "label": "OLED off",
+    "name": "OLED off",
+    "width": 3,
+    "height": 1,
+    "passthru": false,
+    "emulateClick": false,
+    "background": "",
+    "color": "",
+    "icon": "",
+    "buttonColor": "",
+    "textColor": "",
+    "iconColor": "",
+    "iconPosition": "left",
+    "payload": "DISPLAY_OFF",
+    "payloadType": "str",
+    "topic": "topic",
+    "topicType": "msg",
+    "className": "",
+    "enableClick": true,
+    "enablePointerdown": false,
+    "enablePointerup": false
+  }
+]

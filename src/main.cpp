@@ -5,16 +5,10 @@
 #include <PubSubClient.h> // Required for MQTT
 #include <Wire.h>         // Required for I2C communication with OLED
 #include <U8g2lib.h>      // Required for OLED display
-#include <pitches.h>      // Required for buzzer tones
-#include "scheduler.h"    // Required for task scheduling
-
-// Constructor for a 0.96-inch SSD1306 128x64 I2C display using U8g2
-// U8G2_R0 means no rotation
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/U8X8_PIN_NONE);
+#include <cmath>         // For std::isfinite()
 
 // --- Pin Configurations ---
-#define DHTPIN 22     // DHT sensor pin
-#define DHTTYPE DHT11 // DHT sensor type
+#define DHT_PIN 22 // DHT11 data pin
 
 #define OLED_SDA_PIN 21 // OLED SDA pin
 #define OLED_SCL_PIN 19 // OLED SCL pin
@@ -22,7 +16,7 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/U8X8_PIN_NONE);
 #define BUZZER_PIN 25 // Buzzer pin
 
 // --- Wi-Fi & MQTT Configurations ---
-const char *ssid = "iPhone";         // Wi-Fi SSID (name)
+const char *ssid = "iPhone";                    // Wi-Fi SSID (name)
 const char *password = "himomha123"; // Wi-Fi password
 
 // The MQTT Broker address (Change contextually)
@@ -31,6 +25,21 @@ const int mqtt_port = 1883;                    // MQTT broker port
 
 // Specific MQTT Topic for final project
 const char *mqtt_topic = "csc113/ambientenv/";
+const char *DEVICE_ID = "PF";
+
+// --- Timing and Alarm Settings ---
+const unsigned long SENSOR_PERIOD_MS = 2500;
+const float HIGH_TEMP_C = 30.0f;
+
+// Note definitions from pitches.h, in hertz.
+constexpr int NOTE_F4 = 349;
+constexpr int NOTE_G4 = 392;
+constexpr int NOTE_A4 = 440;
+constexpr int NOTE_AS4 = 466;
+constexpr int NOTE_C5 = 523;
+constexpr int NOTE_D5 = 587;
+constexpr int NOTE_E5 = 659;
+constexpr int NOTE_F5 = 698;
 
 // --- Melody and Note Durations ---
 int melody[] = {
@@ -46,10 +55,32 @@ int noteDurations[] = {
     4, 4, 4, 4, 4, 4, 1 // The final NOTE_F5 holds out as a massive whole note (1)
 };
 
+// Constructor for a 0.96-inch SSD1306 128x64 I2C display using U8g2
+// U8G2_R0 means no rotation
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/U8X8_PIN_NONE,
+                                         OLED_SCL_PIN, OLED_SDA_PIN);
+
 // --- Object Initializations ---
-DHT dht(DHTPIN, DHTTYPE);       // DHT sensor object
+DHT dht(DHT_PIN, DHT11);          // DHT sensor object
 WiFiClient espClient;           // Wi-Fi client object
 PubSubClient client(espClient); // MQTT client object
+
+// Holds one valid sample and when it was taken.
+struct Sample
+{
+  float celsius;
+  float humidity;
+  uint32_t capturedAt;
+  uint32_t sequence;
+};
+
+// Latest valid sample and the status of the most recent read.
+struct MonitorState
+{
+  Sample sample{};
+  bool hasSample = false;
+  bool sensorOK = false;
+};
 
 // Function to handle Wi-Fi connection
 void setup_wifi()
@@ -103,11 +134,9 @@ void setup()
   while (!Serial)     // Wait for the serial connection to be established
     continue;
 
-  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN); // Initialize I2C communication for the OLED display
-
   u8g2.begin();                       // Initialize the OLED display
   u8g2.clearBuffer();                 // Clear the OLED display buffer
-  u8g2.setFont(u8g2_font_ncenB08_tr); // Set the font for the OLED display
+  u8g2.setFont(u8g2_font_6x10_tr); // Set the font for the OLED display
   u8g2.drawStr(0, 10, "OLED Ready");  // Draw the "OLED Ready" message on the OLED display
   u8g2.sendBuffer();                  // Send the buffer to the OLED display
 
@@ -116,26 +145,45 @@ void setup()
 
   setup_wifi();                             // Set up the Wi-Fi connection
   client.setServer(mqtt_server, mqtt_port); // Set the MQTT server address and port
+  if (!client.setBufferSize(512)) Serial.println("Could not allocate MQTT packet buffer");
   dht.begin();                              // Initialize the DHT sensor
 }
 
-void measureTemp() // Function to measure temperature and humidity from the DHT sensor
+// The monochrome OLED uses the fill style to show the temperature status.
+void drawTemperatureStatus(float temperature)
 {
-  float h = dht.readHumidity();        // Read the humidity from the DHT sensor
-  float t = dht.readTemperature();     // Read the temperature in Celsius from the DHT sensor
-  float f = dht.readTemperature(true); // Read the temperature in Fahrenheit from the DHT sensor
+  if (temperature >= HIGH_TEMP_C) u8g2.drawDisc(121, 8, 4);
+  else u8g2.drawCircle(121, 8, 4);
+}
 
-  if (isnan(h) || isnan(t) || isnan(f)) // Check if any of the readings are invalid
+// Keep the last valid sample if the DHT11 returns an invalid reading.
+bool takeSample(MonitorState &state)
+{
+  float humidity = dht.readHumidity();
+  float temperature = dht.readTemperature();
+  state.sensorOK = std::isfinite(humidity) && std::isfinite(temperature);
+  if (!state.sensorOK)
   {
-    Serial.println(F("Failed to read from DHT sensor!")); // Print an error message if reading fails
-    return;                                               // Exit the function if reading fails
+    Serial.println("DHT11 read failed");
+    return false;
   }
 
-  float hif = dht.computeHeatIndex(f, h);        // Compute the heat index in Fahrenheit
-  float hic = dht.computeHeatIndex(t, h, false); // Compute the heat index in Celsius
+  state.sample = {temperature, humidity, static_cast<uint32_t>(millis()),
+                  state.sample.sequence + 1};
+  state.hasSample = true;
+  Serial.printf("Sample %lu | %.1f C | %.1f %% RH\n",
+                static_cast<unsigned long>(state.sample.sequence), temperature, humidity);
+  return true;
+}
+
+bool publishSample(const MonitorState &state)
+{
+  float h = state.sample.humidity;
+  float t = state.sample.celsius;
+  float f = t * 1.8f + 32.0f;
 
   JsonDocument doc;    // Create a JSON document to hold the sensor data for MQTT
-  doc["ID"] = "PF";    // Add the device ID to the beginning of the JSON
+  doc["ID"] = DEVICE_ID;  // Add the device ID to the beginning of the JSON
   doc["humidity"] = h; // Add the humidity reading to the JSON
 
   JsonObject temperature = doc["temperature"].to<JsonObject>(); // Create a nested JSON object for temperature
@@ -146,30 +194,54 @@ void measureTemp() // Function to measure temperature and humidity from the DHT 
   gps["lat"] = 48.8584;                         // Add the latitude to the nested JSON object
   gps["lon"] = 2.2945;                          // Add the longitude to the nested JSON object
 
-  char jsonBuffer[256];           // Buffer to hold the JSON string for MQTT
-  serializeJson(doc, jsonBuffer); // Convert the JSON object to a string buffer for MQTT
+  doc["sampleSeq"] = state.sample.sequence;
+  doc["sampleAgeMs"] = static_cast<uint32_t>(millis() - state.sample.capturedAt);
+  doc["sensorOK"] = state.sensorOK;
 
-  Serial.print("Publishing to topic ["); // Print the topic being published to
-  Serial.print(mqtt_topic);
-  Serial.print("]: ");
-  Serial.println(jsonBuffer); // Print the JSON string being published
+  char jsonBuffer[384];
+  if (measureJson(doc) >= sizeof(jsonBuffer))
+  {
+    Serial.println("MQTT telemetry exceeds the buffer");
+    return false;
+  }
+  size_t length = serializeJson(doc, jsonBuffer, sizeof(jsonBuffer));
 
-  if (client.publish(mqtt_topic, jsonBuffer)) // Publish the JSON string to the MQTT topic and check if it was successful
+  bool published = client.publish(
+      mqtt_topic, reinterpret_cast<const uint8_t *>(jsonBuffer), length);
+  Serial.println(published ? "Publish successful!" : "Publish failed!");
+  return published;
+}
+
+void showReadings(const MonitorState &state, const char *mqttStatus)
+{
+  u8g2.clearBuffer();
+  if (state.hasSample)
   {
-    Serial.println("Publish successful!");      // Print a success message if publishing is successful
-    u8g2.clearBuffer();                         // Clear the OLED display buffer before showing the success message
-    u8g2.setFont(u8g2_font_ncenB08_tr);         // Set the font for the OLED display
-    u8g2.drawStr(0, 10, "Publish successful!"); // Draw the success message on the OLED display
-    u8g2.sendBuffer();                          // Send the buffer to the OLED display
+    u8g2.setCursor(0, 14);
+    u8g2.print("Temp: ");
+    u8g2.print(state.sample.celsius, 1);
+    u8g2.print(" C");
+    u8g2.setCursor(0, 32);
+    u8g2.print("Humidity: ");
+    u8g2.print(state.sample.humidity, 1);
+    u8g2.print("%");
   }
-  else // Handle the case where publishing fails
+  if (state.sensorOK) drawTemperatureStatus(state.sample.celsius);
+  u8g2.setCursor(0, 52);
+  u8g2.print(state.sensorOK ? mqttStatus : "DHT11 read failed");
+  u8g2.sendBuffer();
+}
+
+void measureTemp()
+{
+  static MonitorState state;
+  if (!takeSample(state))
   {
-    Serial.println("Publish failed. Is the payload too large or broker down?"); // Print an error message if publishing fails
-    u8g2.clearBuffer();                                                         // Clear the OLED display buffer before showing the error message
-    u8g2.setFont(u8g2_font_ncenB08_tr);                                         // Set the font for the OLED display
-    u8g2.drawStr(0, 10, "Publish failed!");                                     // Draw the error message on the OLED display
-    u8g2.sendBuffer();                                                          // Send the buffer to the OLED display
+    showReadings(state, "");
+    return;
   }
+  bool published = publishSample(state);
+  showReadings(state, published ? "MQTT published" : "MQTT publish failed");
 }
 
 void loop()
@@ -183,7 +255,7 @@ void loop()
   client.loop(); // Handle MQTT client operations
 
   unsigned long now = millis(); // Get the current time in milliseconds
-  if (now - lastRead >= 2500)   // Check if 2.5 seconds have passed since the last read
+  if (now - lastRead >= SENSOR_PERIOD_MS)   // Check if 2.5 seconds have passed since the last read
   {
     lastRead = now; // Update the last read time
     measureTemp();  // Measure and publish temperature
